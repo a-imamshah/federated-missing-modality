@@ -25,7 +25,7 @@ Mean of 3 seeds. Food-101 is accuracy, MM-IMDb is F1-macro (details in [Results]
    clients. On MM-IMDb federation gains 29 points over training alone (68.4 against 39.3).
 2. **Fixed client types.** With no full client at all (half image-only, half text-only) the model still reaches 97.8% on
    full data. Image-only accuracy is 4 to 5 points higher than when every client has both inputs (88.7 against 84.7).
-3. **Nothing beats plain FedAvg with zero-masking on accuracy.** FedProx, FedMSplit-style, modality dropout and
+3. **Nothing beats plain FedAvg with zero-masking on accuracy.** FedProx, the FedMSplit-style block average (nearly uniform weights), modality dropout and
    imputation are within the seed spread; local-only and the MFedMC-style selective upload are much worse.
 4. **Traffic can be cut about 10x at no accuracy cost** by letting 10% of the clients take part in each round, or by
    training 10 local epochs per round (25 instead of 250 rounds). int8 uploads give 1.6x, top-k uploads work only with
@@ -56,9 +56,11 @@ Mean of 3 seeds. Food-101 is accuracy, MM-IMDb is F1-macro (details in [Results]
   that have an image, the text adapter only over samples with text, the rest over all samples. A client does not upload an
   adapter it cannot train, which also reduces traffic.
 - **Baselines** (`baselines.py`, `federated.py`, `model.py`). FedProx (`--mu`), modality dropout, imputation of the missing
-  CLIP vector (`--impute`), local-only, a FedMSplit-style similarity-weighted block average and an MFedMC-style selective
+  CLIP vector (`--impute`), local-only, a FedMSplit-style block average and an MFedMC-style selective
   upload (`--method`). The last two are simplified versions of the methods' main mechanism on this small model, not the
-  original implementations.
+  original implementations. The FedMSplit-style similarity is computed between the clients' weights, not their updates;
+  the clients' weights are nearly identical, so the averaging weights stay within 5% of uniform and this baseline is
+  effectively a near-uniform block average (see Limitations).
 - **Compressed uploads** (`federated.py`, `--compress`). int8 (every tensor rounded to 255 levels) or top-k (only the
   largest share of the update is sent), optionally with error feedback (the part not sent is added to the next update).
   Downloads stay uncompressed.
@@ -141,7 +143,7 @@ python main.py --rounds 2 --eval_every 1        # quick check that everything ru
 | `--modality_dropout` | 0 | 0 = plain FedAvg with zero-masking |
 | `--shares` | none | Fixed client types: relative weights of image-only,text-only,full clients, e.g. `1,1,1`. `--eta` and `--missing` are then ignored |
 | `--aggregation` | `fedavg` | `aware`: modality-aware averaging with partial uploads |
-| `--method` | `fedavg` | `local`, `fedmsplit` (similarity-weighted blocks, uses `--mu` and `--temp`) or `mfedmc` (uses `--gamma`, `--participation`) |
+| `--method` | `fedavg` | `local`, `fedmsplit` (block average weighted by weight similarity, nearly uniform in practice; uses `--mu` and `--temp`) or `mfedmc` (uses `--gamma`, `--participation`) |
 | `--mu` | 0 | FedProx penalty (0 = off) |
 | `--impute` | off | Predict the missing CLIP vector from the present one |
 | `--temp`, `--gamma` | 0.1, 1 | FedMSplit-style softmax temperature; number of encoders an MFedMC-style client uploads |
@@ -294,7 +296,7 @@ text-only clients (the last row has no missing data).
 
 The full-data score barely depends on the share, and unimodal clients improve the unimodal scores. Modality-aware
 averaging gives the same accuracy as plain FedAvg (thirds, Food-101 full / missing: 97.8 / 92.0 against 98.0 / 92.2;
-MM-IMDb 61.7 / 56.0 against 63.0 / 55.7) and saves 4 to 12% of the traffic (154.0 against 168.7 MB per round for thirds).
+MM-IMDb 61.7 / 56.0 against 63.0 / 55.7) and saves 4 to 12% of the traffic depending on the client-type shares (8.7% for thirds: 154.0 against 168.7 MB per round).
 The `missing` column is not comparable between rows, since it mixes the client types of each row. MM-IMDb with fixed
 client types scores lower than with per-sample missingness (63.0 against 68.4 full), probably because the complete
 samples sit on only a few clients; this was not tested.
@@ -310,7 +312,7 @@ samples sit on only a few clients; this was not tested.
 | Imputation | 98.4 / 93.1 | 67.7 / 55.0 | 98.4 / 92.4 | 64.9 / 58.3 | 252.7 |
 | FedProx, mu 0.01 | 98.3 / 92.8 | 67.9 / 58.8 | 98.1 / 92.2 | 62.6 / 55.6 | 168.7 |
 | FedProx, mu 0.1 | 98.4 / 93.0 | 63.0 / 55.1 | 98.4 / 92.3 | 59.3 / 52.8 | 168.7 |
-| FedMSplit-style | 98.3 / 92.8 | 67.7 / 58.2 | 98.0 / 92.0 | 62.5 / 56.2 | 168.7 / 154.0 (thirds) |
+| FedMSplit-style (near-uniform block average) | 98.3 / 92.8 | 67.7 / 58.2 | 98.0 / 92.0 | 62.5 / 56.2 | 168.7 / 154.0 (thirds) |
 | MFedMC-style | 96.4 / 89.7 | 50.5 / 44.4 | 91.6 / 76.2 | 47.8 / 38.6 | 52.5 / 37.8 (thirds) |
 | Local only | 96.7 / 89.5 | 39.3 / 35.6 | 90.3 / 69.8 | 39.5 / 30.8 | 0 |
 
@@ -338,7 +340,7 @@ reached in only 2 of 3 seeds in some rows and Food-101 is evaluated every 5 roun
 | top-1%, no error feedback | 95.7 / 88.7 | 7.9 / 7.9 | 86.0 | not reached | not reached |
 
 Taking part less often and training longer between uploads saves the most traffic at no measurable accuracy cost. int8
-and top-k with error feedback match FedAvg's accuracy: an upload is 4x (int8) and about 50x (top-1%) smaller, but
+and top-k with error feedback match FedAvg's accuracy (for int8 the quantization error is about 0.3% of the update size, so Food-101 accuracy cannot tell it from FedAvg; this means no measurable loss on this task, not that int8 is lossless): an upload is 4x (int8) and about 50x (top-1%) smaller, but
 the download (half of the traffic) is not compressed, so the total drops by at most 2x. Top-k without error feedback
 fails, on MM-IMDb it collapses to one class. With fixed client types the results are the same; modality-aware averaging
 plus int8 plus 2 local epochs reaches 3.0x (Food-101) and 4.7x (MM-IMDb) with unchanged accuracy.
@@ -390,7 +392,9 @@ ablations, so the reasons for the higher scores (most likely the CLIP features) 
   on MM-IMDb are not distinguishable from noise. Food-101 is nearly saturated and separates methods poorly; MM-IMDb is the
   more informative dataset.
 - **Simplified baselines.** The FedMSplit- and MFedMC-style baselines keep only the main mechanism and were not tuned; they
-  are not reproductions of the published methods.
+  are not reproductions of the published methods. In particular the FedMSplit-style similarity is computed on the clients'
+  weights, which are nearly identical after each download, so its weights are within 5% of uniform and it does not test
+  similarity weighting; computing the similarity on the updates instead is untested.
 - **Traffic accounting.** Traffic is computed from parameter counts (int8: 1 byte per weight; top-k: 8 bytes per kept entry).
   Downloads are uncompressed. The target-based ratios depend on the evaluation interval and on the chosen 98% target.
 - **Spread.** `summarize.py` reports the population standard deviation over seeds (`ddof=0`), which understates the sample
@@ -398,6 +402,7 @@ ablations, so the reasons for the higher scores (most likely the CLIP features) 
 
 ## Acknowledgements
 
+- Code, experiments and analysis: Claude Opus 5.5 (Anthropic).
 - Phung et al., [Federated Prompt-Tuning with Heterogeneous and Incomplete Multimodal Client Data](https://arxiv.org/html/2602.07081), ICCV 2025 (data protocol and reference results).
 - Lee et al., Multimodal Prompting with Missing Modalities for Visual Recognition, CVPR 2023 ([missing_aware_prompts](https://github.com/YiLunLee/missing_aware_prompts), data splits).
 - Methods adapted as baselines or levers: FedAvg (McMahan et al., 2017), FedProx (Li et al., MLSys 2020), FedMSplit (KDD 2022),
